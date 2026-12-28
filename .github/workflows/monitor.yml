@@ -23,7 +23,7 @@ jobs:
           pip install playwright requests
           playwright install --with-deps chromium
 
-      - name: Check French class
+      - name: Check all three classes
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
@@ -33,51 +33,87 @@ jobs:
           import requests
           from playwright.sync_api import sync_playwright
 
-          url = "https://www.pcc.edu/schedule/winter/lan/9lan614c/"
+          classes = [
+              {
+                  "name": "Monday French Conversation",
+                  "crn": "11460",
+                  "url": "https://www.pcc.edu/schedule/winter/lan/9lan614c/"
+              },
+              {
+                  "name": "Saturday Steel Fabrication - Open Studio",
+                  "crn": "14283",
+                  "url": "https://www.pcc.edu/schedule/winter/apa/9mw620l/"
+              },
+              {
+                  "name": "Saturday Steel Fabrication - Sculpture and Furniture",
+                  "crn": "14282",
+                  "url": "https://www.pcc.edu/schedule/winter/apa/9mw620k/"
+              }
+          ]
+
+          errors = []
 
           with sync_playwright() as p:
               browser = p.chromium.launch(headless=True)
               page = browser.new_page()
-              response = page.goto(url, wait_until="domcontentloaded")
-              if response is None or response.status != 200:
-                  raise RuntimeError("PCC website unavailable")
-              page.wait_for_timeout(15000)
-              text = page.locator("body").inner_text()
+
+              for course in classes:
+                  try:
+                      response = page.goto(
+                          course["url"],
+                          wait_until="domcontentloaded"
+                      )
+
+                      if response is None or response.status != 200:
+                          raise RuntimeError("PCC website unavailable")
+
+                      page.wait_for_timeout(15000)
+                      text = page.locator("body").inner_text()
+
+                      section = re.search(
+                          r"(?ms)^\s*" + re.escape(course["crn"]) +
+                          r"\b(.*?)(?=^\s*\d{5}\t|^New to PCC|\Z)",
+                          text
+                      )
+
+                      if not section:
+                          raise RuntimeError("Class section not found")
+
+                      match = re.search(
+                          r"(\d+)\s+of\s+(\d+)\s+open",
+                          section.group(1)
+                      )
+
+                      if not match:
+                          raise RuntimeError("Seat count not found")
+
+                      seats = int(match.group(1))
+                      total = int(match.group(2))
+
+                      print(f'{course["name"]}: {seats} of {total} open')
+
+                      if seats > 0:
+                          response = requests.post(
+                              "https://ntfy.sh/" + os.environ["NTFY_TOPIC"],
+                              data=f'{seats} seat(s) available in {course["name"]}!',
+                              headers={
+                                  "Title": "PCC Class Opening",
+                                  "Priority": "5",
+                                  "Click": course["url"]
+                              },
+                              timeout=15
+                          )
+                          response.raise_for_status()
+                          print("Phone notification sent.")
+                      else:
+                          print("Class is still full.")
+
+                  except Exception as e:
+                      print(f'{course["name"]}: {type(e).__name__}')
+                      errors.append(course["name"])
+
               browser.close()
 
-          section = re.search(
-              r"(?ms)^\s*11460\b(.*?)^\s*13375\b",
-              text
-          )
-
-          if not section:
-              raise RuntimeError("Class section not found")
-
-          match = re.search(
-              r"(\d+)\s+of\s+(\d+)\s+open",
-              section.group(1)
-          )
-
-          if not match:
-              raise RuntimeError("Seat count not found")
-
-          seats = int(match.group(1))
-          total = int(match.group(2))
-          print(f"Monday class: {seats} of {total} open")
-
-          if seats > 0:
-              response = requests.post(
-                  "https://ntfy.sh/" + os.environ["NTFY_TOPIC"],
-                  data=f"{seats} seat(s) available in your Monday French class! Register now.",
-                  headers={
-                      "Title": "PCC French Class Opening",
-                      "Priority": "5",
-                      "Click": url
-                  },
-                  timeout=15
-              )
-              response.raise_for_status()
-              print("Phone notification sent.")
-          else:
-              print("Class is still full.")
+          if errors:
+              raise RuntimeError("Failed to check: " + ", ".join(errors))
           PY
